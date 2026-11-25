@@ -23,6 +23,8 @@ REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
                     "Don't display any UI, using defaults for prompts as needed");
 #include <rex/kernel/xam/private.h>
 #include <rex/hook.h>
+#include <rex/input/input.h>
+#include <rex/input/input_system.h>
 #include <rex/types.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread.h>
@@ -223,17 +225,45 @@ class MessageBoxDialog : public XamDialog {
     if (!title_.size()) {
       title_ = "Message Box";
     }
+    focused_button_ = default_button;
   }
 
   uint32_t chosen_button() const { return chosen_button_; }
 
   void OnDraw(ImGuiIO& io) override {
+    // The box is answered with the pad, as on the console (and so with the
+    // keyboard keys mapped to the pad): d-pad or left stick moves between the
+    // buttons, A or START confirms. The mouse still works.
+    const PadAction action = PollPad();
+    if (pad_state_ == PadState::kWaitRelease) {
+      // Already answered; closed once the button is released, so the title does
+      // not see the same press.
+      if (action != PadAction::kConfirmHeld) {
+        Close();
+      }
+      return;
+    }
+    if (action == PadAction::kLeft && focused_button_ > 0) {
+      --focused_button_;
+    } else if (action == PadAction::kRight && focused_button_ + 1 < buttons_.size()) {
+      ++focused_button_;
+    } else if (action == PadAction::kConfirm) {
+      chosen_button_ = static_cast<uint32_t>(focused_button_);
+      pad_state_ = PadState::kWaitRelease;
+      return;
+    }
+
     bool first_draw = false;
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
       has_opened_ = true;
       first_draw = true;
     }
+    // Sized for a TV and centred: at 1:1 the box is a few characters wide.
+    const float ui_scale = std::clamp(io.DisplaySize.y / 720.0f, 1.0f, 2.5f) * 1.5f;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::PushFont(nullptr, ImGui::GetFontSize() * ui_scale);
     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
       if (description_.size()) {
         ImGui::Text("%s", description_.c_str());
@@ -241,23 +271,96 @@ class MessageBoxDialog : public XamDialog {
       if (first_draw) {
         ImGui::SetKeyboardFocusHere();
       }
+      ImGui::Spacing();
       for (size_t i = 0; i < buttons_.size(); ++i) {
-        if (ImGui::Button(buttons_[i].c_str())) {
+        const bool focused = i == focused_button_;
+        if (focused) {
+          ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        } else {
+          ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+        }
+        const bool clicked = ImGui::Button(buttons_[i].c_str());
+        ImGui::PopStyleColor();
+        if (clicked) {
           chosen_button_ = static_cast<uint32_t>(i);
           ImGui::CloseCurrentPopup();
           Close();
         }
         ImGui::SameLine();
       }
+      ImGui::NewLine();
       ImGui::Spacing();
-      ImGui::Spacing();
+      ImGui::TextDisabled("D-pad: select    A: confirm");
       ImGui::EndPopup();
     } else {
       Close();
     }
+    ImGui::PopFont();
   }
 
  private:
+  enum class PadState { kArming, kOpen, kWaitRelease };
+  enum class PadAction { kNone, kLeft, kRight, kConfirm, kConfirmHeld };
+
+  // Reads all four pads (the keyboard driver is one of them) on the UI thread
+  // and turns the state into one action per press.
+  PadAction PollPad() {
+    constexpr uint16_t kConfirmButtons =
+        rex::input::X_INPUT_GAMEPAD_A | rex::input::X_INPUT_GAMEPAD_START;
+    constexpr int16_t kStickDeadzone = 16000;
+    uint16_t buttons = 0;
+    int direction = 0;
+    auto* input_system =
+        static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
+    if (input_system) {
+      for (uint32_t user = 0; user < 4; ++user) {
+        rex::input::X_INPUT_STATE state = {};
+        if (input_system->GetState(user, &state) != X_ERROR_SUCCESS) {
+          continue;
+        }
+        buttons |= static_cast<uint16_t>(state.gamepad.buttons);
+        const int16_t lx = static_cast<int16_t>(state.gamepad.thumb_lx);
+        if (lx > kStickDeadzone) {
+          direction = 1;
+        } else if (lx < -kStickDeadzone) {
+          direction = -1;
+        }
+      }
+    }
+    if (buttons & rex::input::X_INPUT_GAMEPAD_DPAD_LEFT) {
+      direction = -1;
+    } else if (buttons & rex::input::X_INPUT_GAMEPAD_DPAD_RIGHT) {
+      direction = 1;
+    }
+    const bool confirm_held = (buttons & kConfirmButtons) != 0;
+    const int last_direction = last_direction_;
+    last_direction_ = direction;
+
+    switch (pad_state_) {
+      case PadState::kArming:
+        // The press that led to the box is usually still held. The pad only
+        // reads as live on this thread once the dialog is counted as shown.
+        if (xeXamIsUIActive() && !confirm_held) {
+          pad_state_ = PadState::kOpen;
+        }
+        return PadAction::kNone;
+      case PadState::kOpen:
+        if (confirm_held) {
+          return PadAction::kConfirm;
+        }
+        if (direction != 0 && direction != last_direction) {
+          return direction < 0 ? PadAction::kLeft : PadAction::kRight;
+        }
+        return PadAction::kNone;
+      case PadState::kWaitRelease:
+        return confirm_held ? PadAction::kConfirmHeld : PadAction::kNone;
+    }
+    return PadAction::kNone;
+  }
+
+  PadState pad_state_ = PadState::kArming;
+  size_t focused_button_ = 0;
+  int last_direction_ = 0;
   bool has_opened_ = false;
   std::string title_;
   std::string description_;
