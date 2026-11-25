@@ -251,6 +251,9 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   const std::filesystem::path& cache_root() const { return cache_root_; }
   const std::filesystem::path& metadata_root() const { return metadata_root_; }
 
+  /// For apps that link several recompiled images: pick one before the base ConstructRuntime runs.
+  void set_ppc_info(const PPCImageInfo& info) { ppc_info_ = info; }
+
   /// Set a callback that provides guest frame stats to the debug overlay.
   void SetGuestFrameStats(ui::DebugOverlayDialog::FrameStatsProvider provider);
 
