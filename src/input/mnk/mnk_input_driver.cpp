@@ -49,6 +49,13 @@ REXCVAR_DEFINE_STRING(keybind_lstick_right, "D", "Input/Keybinds/Controller", "L
 REXCVAR_DEFINE_STRING(keybind_lstick_press, "C", "Input/Keybinds/Controller", "Left stick press");
 REXCVAR_DEFINE_STRING(keybind_rstick_press, "MMB", "Input/Keybinds/Controller",
                       "Right stick press");
+// Right stick on keys as well as on the captured mouse: titles with stick
+// prompts (Asura's Wrath: push both sticks) are otherwise unplayable on a
+// keyboard.
+REXCVAR_DEFINE_STRING(keybind_rstick_up, "I", "Input/Keybinds/Controller", "Right stick up");
+REXCVAR_DEFINE_STRING(keybind_rstick_down, "K", "Input/Keybinds/Controller", "Right stick down");
+REXCVAR_DEFINE_STRING(keybind_rstick_left, "J", "Input/Keybinds/Controller", "Right stick left");
+REXCVAR_DEFINE_STRING(keybind_rstick_right, "L", "Input/Keybinds/Controller", "Right stick right");
 REXCVAR_DEFINE_STRING(keybind_dpad_up, "Up", "Input/Keybinds/Controller", "D-pad up");
 REXCVAR_DEFINE_STRING(keybind_dpad_down, "Down", "Input/Keybinds/Controller", "D-pad down");
 REXCVAR_DEFINE_STRING(keybind_dpad_left, "Left", "Input/Keybinds/Controller", "D-pad left");
@@ -213,6 +220,15 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
   }
   mouse_dx_ = 0;
   mouse_dy_ = 0;
+  // Right stick keys add to the mouse deflection (clamped below).
+  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_left)))
+    rx -= INT16_MAX;
+  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_right)))
+    rx += INT16_MAX;
+  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_up)))
+    ry += INT16_MAX;
+  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
+    ry -= INT16_MAX;
 
   auto clamp16 = [](int32_t v) -> int16_t {
     return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
@@ -308,6 +324,10 @@ void MnkInputDriver::EnqueueKeystrokesForKey(uint16_t vk, bool down) {
   match(REXCVAR_GET(keybind_lstick_down), VK::kXInputPadLThumbDown);
   match(REXCVAR_GET(keybind_lstick_left), VK::kXInputPadLThumbLeft);
   match(REXCVAR_GET(keybind_lstick_right), VK::kXInputPadLThumbRight);
+  match(REXCVAR_GET(keybind_rstick_up), VK::kXInputPadRThumbUp);
+  match(REXCVAR_GET(keybind_rstick_down), VK::kXInputPadRThumbDown);
+  match(REXCVAR_GET(keybind_rstick_left), VK::kXInputPadRThumbLeft);
+  match(REXCVAR_GET(keybind_rstick_right), VK::kXInputPadRThumbRight);
 }
 
 void MnkInputDriver::CenterCursor() {
