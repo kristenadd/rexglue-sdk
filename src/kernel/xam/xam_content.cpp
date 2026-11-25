@@ -145,8 +145,12 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
     *disposition_ptr = 0;
   }
 
-  auto run = [content_manager, xuid, root_name = root_name.value(), flags, content_data,
-              disposition_ptr,
+  // Copy the root name now: value() is a view into guest memory, and with an
+  // overlapped call this lambda runs later on the dispatch thread, after the
+  // caller may have reused its buffer (Asura's Wrath passes a temporary for
+  // its "DLC0" root; the stale read mounted the package under garbage).
+  auto run = [content_manager, xuid, root_name = std::string(root_name.value()), flags,
+              content_data, disposition_ptr,
               license_mask_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     X_RESULT result = X_ERROR_INVALID_PARAMETER;
     kDispositionState disposition = kDispositionState::Unknown;
