@@ -15,6 +15,7 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/string.h>
+#include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xtypes.h>
@@ -24,6 +25,11 @@
 #endif
 
 #include <fmt/format.h>
+
+REXCVAR_DEFINE_BOOL(xam_enumerate_exhausted_as_success, false, "Kernel",
+                    "Report an exhausted XamEnumerate read as SUCCESS with 0 items instead of "
+                    "NO_MORE_FILES (Mushihimesama Futari's save code needs this; most titles need "
+                    "the error)");
 
 namespace rex {
 namespace kernel {
@@ -64,7 +70,13 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, mapped_void buffer_ptr,
       // cases (proven: case (1) proceeds correctly once remapped), and real
       // hardware must behave the same since saving works on a 360. So always
       // remap an exhausted read (no items written this call) to SUCCESS+0.
-      if (result == X_ERROR_NO_MORE_FILES) {
+      //
+      // This remap is OFF by default (cvar xam_enumerate_exhausted_as_success).
+      // Asura's Wrath (43430817) polls its achievement enumerators until it
+      // receives NO_MORE_FILES; with the remap it loops forever at start-up
+      // (black window). The default is therefore the pass-through behaviour
+      // that upstream has. Futari-style titles must set the cvar to true.
+      if (REXCVAR_GET(xam_enumerate_exhausted_as_success) && result == X_ERROR_NO_MORE_FILES) {
         result = X_ERROR_SUCCESS;
         item_count = 0;
       }
