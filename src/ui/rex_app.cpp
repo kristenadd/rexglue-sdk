@@ -30,6 +30,7 @@
 #include <rex/audio/sdl/sdl_audio_system.h>
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
+#include <rex/kernel/xam/module.h>
 #include <rex/system.h>
 #include <rex/system/achievement_manager.h>
 #include <rex/system/gpu_plugin.h>
@@ -343,6 +344,11 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
         // While a list the title opened itself is up, the title gets no input;
         // only the UI thread (that dialog's own pad poll) still does.
         if (guest_ui_open_.load(std::memory_order_acquire)) {
+          return app_context().IsInUIThread();
+        }
+        // The same for a system dialog of the title (message box and the like):
+        // the dialog reads the pad itself on the UI thread, the title gets none.
+        if (rex::kernel::xam::xeXamIsUIActive()) {
           return app_context().IsInUIThread();
         }
         // HasDialogs() covers every registered dialog (debug/console/settings/
