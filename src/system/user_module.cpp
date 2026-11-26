@@ -9,9 +9,14 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/stream.h>
@@ -22,6 +27,10 @@
 #include <rex/system/xex_module.h>
 #include <rex/system/xfile.h>
 #include <rex/system/xthread.h>
+
+REXCVAR_DEFINE_STRING(title_update_path, "", "Runtime",
+                      "Host path of a title update (default.xexp) to apply to default.xex; "
+                      "used instead of a default.xexp beside it");
 
 namespace rex::system {
 
@@ -100,6 +109,48 @@ X_STATUS UserModule::LoadFromFile(const std::string_view path) {
   // Only XEX returns X_STATUS_PENDING
   if (result != X_STATUS_PENDING) {
     return result;
+  }
+
+  // A title update given as a host file (title_update_path) wins over a sibling one. Main
+  // executable only.
+  const std::string tu_host_path = REXCVAR_GET(title_update_path);
+  if (!tu_host_path.empty()) {
+    std::string lowered = name_;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lowered == "default" || lowered == "default.xex") {
+      std::vector<uint8_t> patch_data;
+      {
+        std::ifstream in(std::filesystem::path(rex::to_path(tu_host_path)), std::ios::binary);
+        if (in) {
+          patch_data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+      }
+      if (patch_data.empty()) {
+        REXSYS_ERROR("Title update file could not be read: {}", tu_host_path);
+        return X_STATUS_UNSUCCESSFUL;
+      }
+      REXSYS_INFO("Loading XEX patch from host file {}", tu_host_path);
+      auto patch_module = object_ref<UserModule>(new UserModule(kernel_state_));
+      patch_module->name_ = "default.xexp";
+      patch_module->path_ = "default.xexp";
+      result = patch_module->LoadFromMemory(patch_data.data(), patch_data.size());
+      if (result == X_STATUS_PENDING) {
+        result = patch_module->LoadXexContinue();
+      }
+      if (!result) {
+        result = patch_module->xex_module()->ApplyPatch(xex_module());
+        if (result) {
+          REXSYS_ERROR("Failed to apply XEX patch, code: {}", result);
+        }
+      } else {
+        REXSYS_ERROR("Failed to load XEX patch, code: {}", result);
+      }
+      if (result) {
+        return X_STATUS_UNSUCCESSFUL;
+      }
+      return LoadXexContinue();
+    }
   }
 
   // Search for sibling XEX patch file
