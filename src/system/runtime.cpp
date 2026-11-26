@@ -9,11 +9,15 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <cstdio>
+#include <cstring>
+
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/filesystem/devices/disc_image_device.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/null_device.h>
+#include <rex/filesystem/devices/stfs_container_device.h>
 #include <rex/filesystem/vfs.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
@@ -303,14 +307,28 @@ bool Runtime::SetupVfs() {
   }
 
   // Mount game_data_root as \Device\Harddisk0\Partition1: a disc image file (ISO) through the disc
-  // image device, anything else as a host folder.
+  // image device, the header file of a Games on Demand / installed-game package (an XContent file
+  // with its "<name>.data" folder beside it) through the STFS/SVOD container device, anything else
+  // as a host folder.
   auto mount_path = "\\Device\\Harddisk0\\Partition1";
   std::unique_ptr<rex::filesystem::Device> device;
+  bool is_package = false;
   if (std::filesystem::is_regular_file(abs_game_root)) {
-    device = std::make_unique<rex::filesystem::DiscImageDevice>(mount_path, abs_game_root);
+    if (auto* magic_file = rex::filesystem::OpenFile(abs_game_root, "rb")) {
+      char magic[4] = {};
+      is_package = std::fread(magic, 1, 4, magic_file) == 4 &&
+                   (std::memcmp(magic, "LIVE", 4) == 0 || std::memcmp(magic, "PIRS", 4) == 0 ||
+                    std::memcmp(magic, "CON ", 4) == 0);
+      std::fclose(magic_file);
+    }
+    if (is_package) {
+      device = std::make_unique<rex::filesystem::StfsContainerDevice>(mount_path, abs_game_root);
+    } else {
+      device = std::make_unique<rex::filesystem::DiscImageDevice>(mount_path, abs_game_root);
+    }
     if (!device->Initialize()) {
-      REXSYS_ERROR("Runtime::SetupVfs: {} is not a readable Xbox 360 disc image",
-                   abs_game_root.string());
+      REXSYS_ERROR("Runtime::SetupVfs: {} is not a readable Xbox 360 {}", abs_game_root.string(),
+                   is_package ? "game package (Games on Demand / installed game)" : "disc image");
       return false;
     }
   } else {
@@ -326,7 +344,9 @@ bool Runtime::SetupVfs() {
     return false;
   }
   REXSYS_INFO("  Mounted {} at {}{}", abs_game_root.string(), mount_path,
-              std::filesystem::is_regular_file(abs_game_root) ? " (disc image)" : "");
+              is_package                                        ? " (game package)"
+              : std::filesystem::is_regular_file(abs_game_root) ? " (disc image)"
+                                                                : "");
 
   // Register symbolic links for game: and D:
   file_system_->RegisterSymbolicLink("game:", mount_path);
