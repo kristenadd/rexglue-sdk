@@ -20,7 +20,10 @@
 
 #include <rex/system/interfaces/graphics.h>
 
-#if defined(_WIN32)
+#if defined(REXGLUE_STATIC_RUNTIME)
+// Statically linked plugin: nothing is exported, the host finds it by name.
+#define REX_GPU_PLUGIN_EXPORT
+#elif defined(_WIN32)
 #define REX_GPU_PLUGIN_EXPORT __declspec(dllexport)
 #else
 #define REX_GPU_PLUGIN_EXPORT __attribute__((visibility("default")))
@@ -45,6 +48,16 @@ struct GpuCreateInfo {
 //                                                const GpuCreateInfo* info);
 using GpuAbiVersionFn = uint32_t (*)();
 using GpuCreateFn = IGraphicsSystem* (*)(uint32_t abi_version, const GpuCreateInfo* info);
+
+#if defined(REXGLUE_STATIC_RUNTIME)
+// Static builds: a plugin linked into the executable registers its two entry
+// points under its name from a file-scope object (see graphics/plugin_main.cpp);
+// LoadGpuPlugin then calls them instead of loading a library. The host has to
+// link the plugin library whole-archive or the registration is dropped.
+struct StaticGpuPluginRegistrar {
+  StaticGpuPluginRegistrar(const char* name, GpuAbiVersionFn abi_version_fn, GpuCreateFn create_fn);
+};
+#endif
 
 // Loads rexgpu-<name> from the executable's directory and constructs its
 // graphics system. Returns nullptr after logging a detailed error (missing

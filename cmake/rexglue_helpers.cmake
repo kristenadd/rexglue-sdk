@@ -227,9 +227,10 @@ function(rexglue_configure_target target_name)
 
     rexglue_apply_target_settings(${target_name})
 
-    if(WIN32)
+    if(WIN32 AND NOT REXGLUE_STATIC_RUNTIME)
         # Stage runtime DLLs (rexruntime, TracyClient, etc.) next to the host
         # binary on every link. copy_if_different is a no-op when up to date.
+        # (REXGLUE_STATIC_RUNTIME: there are none; the host is one executable.)
         add_custom_command(TARGET ${target_name} POST_BUILD
             COMMAND "$<$<BOOL:$<TARGET_RUNTIME_DLLS:${target_name}>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:${target_name}>;$<TARGET_FILE_DIR:${target_name}>>"
             COMMAND_EXPAND_LISTS
@@ -278,12 +279,19 @@ function(rexglue_configure_target target_name)
                 "rexglue_configure_target: unknown GPU plugin '${_plugin}' "
                 "(no target rexgpu-${_plugin} or rex::gpu-${_plugin})")
         endif()
-        add_custom_command(TARGET ${target_name} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:${_plugin_target}>
-                $<TARGET_FILE_DIR:${target_name}>
-            VERBATIM
-        )
+        if(REXGLUE_STATIC_RUNTIME)
+            # Static plugin: linked whole into the host (its registration is a
+            # file-scope object a plain static link would drop); nothing to stage.
+            target_link_libraries(${target_name} PRIVATE
+                "$<LINK_LIBRARY:WHOLE_ARCHIVE,${_plugin_target}>")
+        else()
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:${_plugin_target}>
+                    $<TARGET_FILE_DIR:${target_name}>
+                VERBATIM
+            )
+        endif()
         unset(_plugin_target)
     endforeach()
 endfunction()

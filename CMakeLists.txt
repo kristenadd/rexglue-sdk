@@ -23,6 +23,12 @@ option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
 option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
 option(REXGLUE_ENABLE_FIDELITYFX "Enable optional AMD FidelityFX integration (experimental)" OFF)
 option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" ON)
+# Build rexruntime and rexgpu-xenos as static libraries and register the Xenos
+# GPU system statically (no rexgpu-xenos.dll, no LoadLibrary by name), so a host
+# can link them whole into ONE executable. The host must link both libraries
+# whole-archive: kernel exports and cvars register through file-scope objects
+# that a normal static link would drop. Default OFF: shared libraries as before.
+option(REXGLUE_STATIC_RUNTIME "Build rexruntime and rexgpu-xenos as static libraries (single-executable hosts)" OFF)
 option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter registry and overlay" ON)
 # Propagate profiling defines globally (compiled out in Release)
 if(REXGLUE_ENABLE_TRACY)
@@ -240,9 +246,16 @@ configure_file(
 )
 
 # Output directories (multi-config appends /<Config>/ automatically)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+# A static-runtime build gets its own folder: its libraries share file names
+# (rexruntime.lib, fmt.lib, ...) with the shared build's, and are built with a
+# different C runtime.
+set(REXGLUE_OUT_DIR "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+if(REXGLUE_STATIC_RUNTIME)
+    set(REXGLUE_OUT_DIR "${REXGLUE_OUT_DIR}-static")
+endif()
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REXGLUE_OUT_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REXGLUE_OUT_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REXGLUE_OUT_DIR}")
 
 # Sanitizer support for debugging memory corruption and undefined behavior
 if(REXGLUE_ENABLE_SANITIZERS)
