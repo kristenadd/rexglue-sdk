@@ -715,8 +715,12 @@ void SettingsDialog::OnDraw(ImGuiIO& /*io*/) {
 
   // Bottom bar: Save / Reset-all, the config filename, and a restart hint.
   ImGui::Separator();
-  if (ImGui::Button("Save to config"))
-    rex::cvar::SaveConfig(config_path_);
+  if (ImGui::Button("Save to config")) {
+    if (save_handler_)
+      save_handler_();
+    else
+      rex::cvar::SaveConfig(config_path_);
+  }
   ImGui::SameLine();
   if (ImGui::Button("Reset all to defaults"))
     rex::cvar::ResetAllToDefaults();

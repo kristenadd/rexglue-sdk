@@ -138,6 +138,11 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// fonts via AddFontFromMemoryTTF() or similar.
   virtual void OnConfigureFonts(ImFontAtlas* atlas) { (void)atlas; }
 
+  /// Called by the settings overlay's "Save to config" button. Return true if
+  /// the app wrote its own config file; false to let the SDK save the changed
+  /// cvars to config_path as flat `name = value` lines.
+  virtual bool OnSaveSettings() { return false; }
+
   /// Called after logging is initialized. Add log sinks here.
   virtual void OnPostInitLogging() {}
 

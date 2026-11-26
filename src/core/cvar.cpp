@@ -291,6 +291,15 @@ bool SetFlagByName(std::string_view name, std::string_view value) {
   return success;
 }
 
+bool SetFlagByNameOrDefer(std::string_view name, std::string_view value) {
+  if (GetFlagInfo(name) == nullptr) {
+    std::lock_guard lock(GetRegistryMutex());
+    GetPendingValuesStorage()[std::string(name)].config = std::string(value);
+    return true;
+  }
+  return SetFlagByName(name, value);
+}
+
 bool InvokeCommand(std::string_view name, std::string_view args) {
   std::function<void(std::string_view)> cb;
   {
