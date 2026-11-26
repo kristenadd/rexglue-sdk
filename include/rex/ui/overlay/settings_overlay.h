@@ -11,6 +11,7 @@
  */
 #pragma once
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <rex/ui/imgui_dialog.h>
 
@@ -25,6 +26,10 @@ class SettingsDialog : public ImGuiDialog {
   // config_path: where "Save to config" writes (e.g. exe_dir / "app.toml")
   SettingsDialog(ImGuiDrawer* imgui_drawer, std::filesystem::path config_path);
   ~SettingsDialog();
+
+  // Replaces what the "Save to config" button does (default: cvar::SaveConfig
+  // to config_path). For apps whose config file has a format of its own.
+  void SetSaveHandler(std::function<void()> handler) { save_handler_ = std::move(handler); }
 
  protected:
   void OnDraw(ImGuiIO& io) override;
@@ -41,6 +46,7 @@ class SettingsDialog : public ImGuiDialog {
   void DrawKeybindRow(const rex::cvar::FlagEntry& entry);
 
   std::filesystem::path config_path_;
+  std::function<void()> save_handler_;
   char search_buf_[128] = {};
   std::string selected_category_;
   std::string capturing_bind_name_;

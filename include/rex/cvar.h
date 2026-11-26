@@ -177,6 +177,12 @@ std::optional<size_t> RegisterFlag(FlagEntry entry);
 void UnregisterFlag(std::string_view name);
 
 bool SetFlagByName(std::string_view name, std::string_view value);
+
+// Like SetFlagByName, but a cvar that is not registered yet (one owned by a
+// runtime-loaded plugin DLL) keeps the value as a config-file value and gets
+// it when it registers, exactly as LoadConfig does for a config-file key.
+// Returns false only when the cvar exists and rejects the value.
+bool SetFlagByNameOrDefer(std::string_view name, std::string_view value);
 std::string GetFlagByName(std::string_view name);
 
 // Invoke a registered command by name, passing the raw argument text.

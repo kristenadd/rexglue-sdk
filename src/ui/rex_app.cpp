@@ -523,6 +523,10 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
       settings_overlay_.reset();
     } else {
       settings_overlay_ = std::make_unique<ui::SettingsDialog>(imgui_drawer_.get(), config_path_);
+      settings_overlay_->SetSaveHandler([this] {
+        if (!OnSaveSettings())
+          rex::cvar::SaveConfig(config_path_);
+      });
     }
   });
   rex::ui::RegisterBind("bind_achievements", "F7", "Toggle achievements overlay", [this] {
