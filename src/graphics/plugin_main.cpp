@@ -51,3 +51,9 @@ extern "C" REX_GPU_PLUGIN_EXPORT rex::system::IGraphicsSystem* rex_gpu_create(
   REXLOG_ERROR("rexgpu-xenos: requested backend '{}' is not compiled into this plugin", backend);
   return nullptr;
 }
+
+#if defined(REXGLUE_STATIC_RUNTIME)
+// Static build: the host looks the plugin up by name instead of loading a DLL.
+static rex::system::StaticGpuPluginRegistrar s_register_xenos_plugin("xenos", &rex_gpu_abi_version,
+                                                                     &rex_gpu_create);
+#endif

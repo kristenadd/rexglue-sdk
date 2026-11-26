@@ -12,6 +12,7 @@
 #include <rex/system/gpu_plugin.h>
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,18 @@
 namespace rex::system {
 
 namespace {
+
+#if defined(REXGLUE_STATIC_RUNTIME)
+struct StaticGpuPlugin {
+  GpuAbiVersionFn abi_version_fn;
+  GpuCreateFn create_fn;
+};
+
+std::map<std::string, StaticGpuPlugin, std::less<>>& StaticGpuPlugins() {
+  static std::map<std::string, StaticGpuPlugin, std::less<>> plugins;
+  return plugins;
+}
+#endif
 
 // Plugin binaries follow the SDK's per-config postfix convention; this TU is
 // part of rexruntime, so REXGLUE_BUILD_CONFIG matches the plugin's config.
@@ -52,6 +65,40 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
 
 }  // namespace
 
+#if defined(REXGLUE_STATIC_RUNTIME)
+StaticGpuPluginRegistrar::StaticGpuPluginRegistrar(const char* name, GpuAbiVersionFn abi_version_fn,
+                                                   GpuCreateFn create_fn) {
+  StaticGpuPlugins()[name] = {abi_version_fn, create_fn};
+}
+
+std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
+  auto it = StaticGpuPlugins().find(name);
+  if (it == StaticGpuPlugins().end()) {
+    REXSYS_ERROR(
+        "GPU plugin '{}' is not linked into this executable (link rexgpu-{} whole-archive).", name,
+        name);
+    return nullptr;
+  }
+  uint32_t plugin_abi = it->second.abi_version_fn();
+  if (plugin_abi != kGpuPluginAbiVersion) {
+    REXSYS_ERROR("GPU plugin '{}' has ABI version {}, host expects {}", name, plugin_abi,
+                 kGpuPluginAbiVersion);
+    return nullptr;
+  }
+  std::string backend_str(backend);
+  GpuCreateInfo info{};
+  info.struct_size = sizeof(GpuCreateInfo);
+  info.backend = backend_str.c_str();
+  IGraphicsSystem* graphics_system = it->second.create_fn(kGpuPluginAbiVersion, &info);
+  if (!graphics_system) {
+    REXSYS_ERROR("GPU plugin '{}' factory returned no graphics system (backend '{}')", name,
+                 backend_str);
+    return nullptr;
+  }
+  REXSYS_INFO("GPU plugin '{}' loaded (linked into the executable)", name);
+  return std::unique_ptr<IGraphicsSystem>(graphics_system);
+}
+#else
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
   auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
   if (!std::filesystem::exists(path)) {
@@ -99,5 +146,6 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
   REXSYS_INFO("GPU plugin '{}' loaded ({})", name, path.filename().string());
   return std::unique_ptr<IGraphicsSystem>(graphics_system);
 }
+#endif  // REXGLUE_STATIC_RUNTIME
 
 }  // namespace rex::system

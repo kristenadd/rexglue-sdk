@@ -97,7 +97,12 @@ if(REXGLUE_USE_D3D12)
         ${REXGPU_XENOS_D3D12_SOURCES})
 endif()
 
-add_library(rexgpu-xenos SHARED ${REXGPU_XENOS_SOURCES})
+if(REXGLUE_STATIC_RUNTIME)
+    # Linked whole into the host; plugin_main.cpp registers it (gpu_plugin.h).
+    add_library(rexgpu-xenos STATIC ${REXGPU_XENOS_SOURCES})
+else()
+    add_library(rexgpu-xenos SHARED ${REXGPU_XENOS_SOURCES})
+endif()
 add_library(rex::gpu-xenos ALIAS rexgpu-xenos)
 
 set_target_properties(rexgpu-xenos PROPERTIES
