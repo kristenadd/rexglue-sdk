@@ -14,11 +14,13 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <utility>
 
-#include <rex/assert.h>
 #include <rex/graphics/hitch_stats.h>
+#include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/shared_memory.h>
@@ -32,6 +34,10 @@
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
 #include <rex/ui/d3d12/d3d12_util.h>
+
+REXCVAR_DEFINE_BOOL(d3d12_texture_heap_pool, true, "GPU/D3D12",
+                    "Place textures in pooled heaps instead of one committed resource each "
+                    "(cheaper creation)");
 
 namespace rex::graphics::d3d12 {
 
@@ -1428,6 +1434,85 @@ D3D12TextureCache::D3D12Texture::~D3D12Texture() {
   for (const auto& descriptor_pair : srv_descriptors_) {
     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
   }
+  if (pool_heap_index_ != UINT32_MAX) {
+    // The placed resource must be gone before its range of the heap can be given to another one.
+    resource_.Reset();
+    d3d12_texture_cache.FreeTextureHeapRange(pool_heap_index_, pool_offset_, pool_size_);
+  }
+}
+
+bool D3D12TextureCache::AllocateTextureHeapRange(uint64_t size, uint64_t alignment,
+                                                 uint32_t& heap_index_out, uint64_t& offset_out) {
+  if (!size || size > kTextureHeapMaxTextureSize || !alignment) {
+    return false;
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    for (uint32_t i = 0; i < texture_heaps_.size(); ++i) {
+      auto& free_ranges = texture_heaps_[i].free_ranges;
+      for (auto it = free_ranges.begin(); it != free_ranges.end(); ++it) {
+        uint64_t range_offset = it->first;
+        uint64_t range_size = it->second;
+        uint64_t aligned_offset = (range_offset + alignment - 1) / alignment * alignment;
+        if (aligned_offset + size > range_offset + range_size) {
+          continue;
+        }
+        free_ranges.erase(it);
+        if (aligned_offset > range_offset) {
+          free_ranges.emplace(range_offset, aligned_offset - range_offset);
+        }
+        uint64_t end = aligned_offset + size;
+        if (end < range_offset + range_size) {
+          free_ranges.emplace(end, range_offset + range_size - end);
+        }
+        heap_index_out = i;
+        offset_out = aligned_offset;
+        return true;
+      }
+    }
+    if (pass) {
+      break;
+    }
+    // No room in the existing heaps - add one.
+    const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+    D3D12_HEAP_DESC heap_desc = {};
+    heap_desc.SizeInBytes = kTextureHeapSize;
+    heap_desc.Properties = ui::d3d12::util::kHeapPropertiesDefault;
+    heap_desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    heap_desc.Flags =
+        D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | provider.GetHeapFlagCreateNotZeroed();
+    TextureHeap new_heap;
+    if (FAILED(provider.GetDevice()->CreateHeap(&heap_desc, IID_PPV_ARGS(&new_heap.heap)))) {
+      REXGPU_WARN("D3D12TextureCache: failed to create a {} MB texture heap",
+                  kTextureHeapSize >> 20);
+      return false;
+    }
+    new_heap.free_ranges.emplace(0, kTextureHeapSize);
+    texture_heaps_.push_back(std::move(new_heap));
+    REXGPU_INFO("D3D12TextureCache: texture heap {} created ({} MB each)", texture_heaps_.size(),
+                kTextureHeapSize >> 20);
+  }
+  return false;
+}
+
+void D3D12TextureCache::FreeTextureHeapRange(uint32_t heap_index, uint64_t offset, uint64_t size) {
+  if (heap_index >= texture_heaps_.size()) {
+    return;
+  }
+  auto& free_ranges = texture_heaps_[heap_index].free_ranges;
+  auto next = free_ranges.lower_bound(offset);
+  if (next != free_ranges.begin()) {
+    auto prev = std::prev(next);
+    if (prev->first + prev->second == offset) {
+      offset = prev->first;
+      size += prev->second;
+      free_ranges.erase(prev);
+    }
+  }
+  if (next != free_ranges.end() && offset + size == next->first) {
+    size += next->second;
+    free_ranges.erase(next);
+  }
+  free_ranges.emplace(offset, size);
 }
 
 bool D3D12TextureCache::IsDecompressionNeeded(xenos::TextureFormat format, uint32_t width,
@@ -1552,6 +1637,24 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
   Microsoft::WRL::ComPtr<ID3D12Resource> resource;
   hitch::g_stats.textures_created.fetch_add(1, std::memory_order_relaxed);
   hitch::ScopedUs hitch_scope(hitch::g_stats.texture_create_us);
+  if (REXCVAR_GET(d3d12_texture_heap_pool)) {
+    D3D12_RESOURCE_ALLOCATION_INFO allocation_info = device->GetResourceAllocationInfo(0, 1, &desc);
+    uint32_t pool_heap_index;
+    uint64_t pool_offset;
+    if (allocation_info.SizeInBytes != UINT64_MAX &&
+        AllocateTextureHeapRange(allocation_info.SizeInBytes, allocation_info.Alignment,
+                                 pool_heap_index, pool_offset)) {
+      if (SUCCEEDED(device->CreatePlacedResource(texture_heaps_[pool_heap_index].heap.Get(),
+                                                 pool_offset, &desc, resource_state, nullptr,
+                                                 IID_PPV_ARGS(&resource)))) {
+        auto* pooled_texture = new D3D12Texture(*this, key, resource.Get(), resource_state);
+        pooled_texture->SetPoolAllocation(pool_heap_index, pool_offset,
+                                          allocation_info.SizeInBytes);
+        return std::unique_ptr<Texture>(pooled_texture);
+      }
+      FreeTextureHeapRange(pool_heap_index, pool_offset, allocation_info.SizeInBytes);
+    }
+  }
   if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesDefault,
                                              provider.GetHeapFlagCreateNotZeroed(), &desc,
                                              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {

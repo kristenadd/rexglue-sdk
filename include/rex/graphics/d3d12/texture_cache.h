@@ -13,6 +13,7 @@
 
 #include <array>
 #include <functional>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -268,7 +269,17 @@ class D3D12TextureCache final : public TextureCache {
       srv_descriptors_.emplace(descriptor_key, descriptor_index);
     }
 
+    // For a resource placed in one of the texture cache's pooled heaps.
+    void SetPoolAllocation(uint32_t heap_index, uint64_t offset, uint64_t size) {
+      pool_heap_index_ = heap_index;
+      pool_offset_ = offset;
+      pool_size_ = size;
+    }
+
    private:
+    uint32_t pool_heap_index_ = UINT32_MAX;
+    uint64_t pool_offset_ = 0;
+    uint64_t pool_size_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     D3D12_RESOURCE_STATES resource_state_;
     std::unique_ptr<D3D12Texture> texture_3d_as_2d_;
@@ -461,6 +472,20 @@ class D3D12TextureCache final : public TextureCache {
   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, kLoadShaderCount> load_pipelines_;
   // Load pipelines for resolution-scaled resolve targets.
   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, kLoadShaderCount> load_pipelines_scaled_;
+
+  // Pooled heaps that most textures are placed in: creating a committed resource per texture costs
+  // a kernel allocation each (several ms), which stalls frames that create hundreds of textures.
+  struct TextureHeap {
+    Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+    // Free ranges, offset -> size.
+    std::map<uint64_t, uint64_t> free_ranges;
+  };
+  static constexpr uint64_t kTextureHeapSize = UINT64_C(128) << 20;
+  static constexpr uint64_t kTextureHeapMaxTextureSize = UINT64_C(32) << 20;
+  std::vector<TextureHeap> texture_heaps_;
+  bool AllocateTextureHeapRange(uint64_t size, uint64_t alignment, uint32_t& heap_index_out,
+                                uint64_t& offset_out);
+  void FreeTextureHeapRange(uint32_t heap_index, uint64_t offset, uint64_t size);
 
   std::vector<SRVDescriptorCachePage> srv_descriptor_cache_;
   uint32_t srv_descriptor_cache_allocated_;
