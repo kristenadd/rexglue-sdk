@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <rex/graphics/hitch_stats.h>
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
@@ -763,6 +764,7 @@ void PipelineCache::EndSubmission() {
     pipeline_storage_file_flush_needed_ = false;
   }
   if (!creation_threads_.empty()) {
+    hitch::ScopedUs hitch_scope(hitch::g_stats.pipeline_sync_us);
     CreateQueuedPipelinesOnProcessorThread();
     // Await creation of all queued pipelines.
     bool await_creation_completion_event;
@@ -1009,6 +1011,7 @@ bool PipelineCache::ConfigurePipeline(
   }
   PROFILE_PIPELINE_CACHE_MISS();
 
+  hitch::g_stats.pipelines_new.fetch_add(1, std::memory_order_relaxed);
   Pipeline* new_pipeline = new Pipeline;
   std::memcpy(&new_pipeline->description, &runtime_description, sizeof(runtime_description));
   new_pipeline->root_signature.store(runtime_description.root_signature, std::memory_order_release);
@@ -1033,6 +1036,7 @@ bool PipelineCache::ConfigurePipeline(
     }
     creation_request_cond_.notify_one();
   } else {
+    hitch::ScopedUs hitch_scope(hitch::g_stats.pipeline_sync_us);
     new_pipeline->state.store(CreateD3D12Pipeline(runtime_description), std::memory_order_release);
   }
 
@@ -1060,6 +1064,8 @@ bool PipelineCache::TranslateAnalyzedShader(DxbcShaderTranslator& translator,
                                             IDxbcConverter* dxbc_converter, IDxcUtils* dxc_utils,
                                             IDxcCompiler* dxc_compiler) {
   D3D12Shader& shader = static_cast<D3D12Shader&>(translation.shader());
+  hitch::g_stats.shaders_translated.fetch_add(1, std::memory_order_relaxed);
+  hitch::ScopedUs hitch_scope(hitch::g_stats.shader_translate_us);
 
   // Perform translation.
   // If this fails the shader will be marked as invalid and ignored later.

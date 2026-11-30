@@ -13,6 +13,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 #include <rex/assert.h>
@@ -23,6 +24,7 @@
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
+#include <rex/graphics/hitch_stats.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
@@ -31,6 +33,11 @@
 #include <rex/memory/utils.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
+
+REXCVAR_DEFINE_INT32(
+    gpu_hitch_log_ms, 0, "GPU",
+    "Log every guest frame longer than this many milliseconds with what the GPU thread did in it "
+    "(0 = off)");
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -1921,6 +1928,131 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
+  if (int32_t hitch_ms = REXCVAR_GET(gpu_hitch_log_ms); hitch_ms > 0) {
+    static std::chrono::steady_clock::time_point last_swap;
+    static uint64_t frame_index = 0;
+    auto now = std::chrono::steady_clock::now();
+    // Watchdog: when a frame is already 250 ms (and again 600 ms) late, capture this thread's call
+    // stack.
+    static std::atomic<int64_t> watch_last_swap_ns{0};
+    static std::atomic<uint64_t> watch_frame{0};
+    static HANDLE gpu_thread = nullptr;
+    if (!gpu_thread) {
+      DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &gpu_thread, 0,
+                      FALSE, DUPLICATE_SAME_ACCESS);
+      std::thread([] {
+        uint64_t dumped_frame = 0;
+        int dumped_stage = 0;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        for (;;) {
+          Sleep(25);
+          int64_t last = watch_last_swap_ns.load();
+          uint64_t frame = watch_frame.load();
+          if (!last) {
+            continue;
+          }
+          int64_t late_ms =
+              (std::chrono::steady_clock::now().time_since_epoch().count() - last) / 1000000;
+          if (frame != dumped_frame) {
+            dumped_frame = frame;
+            dumped_stage = 0;
+          }
+          int want_stage = late_ms >= 600 ? 2 : (late_ms >= 250 ? 1 : 0);
+          if (want_stage <= dumped_stage) {
+            continue;
+          }
+          dumped_stage = want_stage;
+          uintptr_t pcs[40];
+          int count = 0;
+          if (SuspendThread(gpu_thread) == DWORD(-1)) {
+            continue;
+          }
+          CONTEXT ctx;
+          ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+          if (GetThreadContext(gpu_thread, &ctx)) {
+            while (count < 40 && ctx.Rip) {
+              pcs[count++] = ctx.Rip;
+              DWORD64 image_base = 0;
+              PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+              if (!fn) {
+                // Leaf function: the return address is at the top of the stack.
+                ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+                ctx.Rsp += 8;
+                if (count > 1) {
+                  break;
+                }
+                continue;
+              }
+              void* handler_data = nullptr;
+              DWORD64 establisher = 0;
+              RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data,
+                               &establisher, nullptr);
+            }
+          }
+          ResumeThread(gpu_thread);
+          std::string text;
+          for (int i = 0; i < count; ++i) {
+            HMODULE mod = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(pcs[i]), &mod);
+            if (reinterpret_cast<uintptr_t>(mod) == base) {
+              text += fmt::format(" asura+0x{:X}", pcs[i] - base);
+            } else {
+              char name[MAX_PATH] = {};
+              GetModuleFileNameA(mod, name, MAX_PATH);
+              const char* leaf = strrchr(name, 92);
+              text += fmt::format(" {}+0x{:X}", leaf ? leaf + 1 : "?",
+                                  pcs[i] - reinterpret_cast<uintptr_t>(mod));
+            }
+          }
+          REXGPU_WARN("HITCH-STACK after frame {} ({} ms late):{}", frame, late_ms, text);
+        }
+      }).detach();
+    }
+    watch_last_swap_ns.store(now.time_since_epoch().count());
+    watch_frame.store(frame_index);
+    auto& hs = hitch::g_stats;
+    uint32_t pipelines = hs.pipelines_new.exchange(0);
+    uint64_t pipeline_us = hs.pipeline_sync_us.exchange(0);
+    uint32_t shaders = hs.shaders_translated.exchange(0);
+    uint64_t shader_us = hs.shader_translate_us.exchange(0);
+    uint32_t textures = hs.textures_loaded.exchange(0);
+    uint64_t texture_us = hs.texture_load_us.exchange(0);
+    uint32_t tex_created = hs.textures_created.exchange(0);
+    uint64_t tex_create_us = hs.texture_create_us.exchange(0);
+    uint64_t idle_us = hs.gpu_idle_us.exchange(0);
+    uint64_t swap_us = hs.swap_us.exchange(0);
+    uint32_t reads = hs.file_reads.exchange(0);
+    uint64_t read_us = hs.file_read_us.exchange(0);
+    uint64_t read_bytes = hs.file_read_bytes.exchange(0);
+    uint32_t opens = hs.file_opens.exchange(0);
+    uint32_t rb_sync = hs.readback_sync.exchange(0);
+    uint64_t rb_sync_us = hs.readback_sync_us.exchange(0);
+    uint64_t rb_sync_bytes = hs.readback_sync_bytes.exchange(0);
+    uint32_t rb_fast = hs.readback_fast.exchange(0);
+    uint64_t open_us = hs.file_open_us.exchange(0);
+    if (frame_index++ != 0) {
+      double ms = std::chrono::duration<double, std::milli>(now - last_swap).count();
+      if (ms >= hitch_ms) {
+        REXGPU_WARN(
+            "HITCH frame {} {:.1f} ms: new pipelines {} (blocked {:.1f} ms), shaders translated {} "
+            "({:.1f} ms), "
+            "textures loaded {} ({:.1f} ms), created {} ({:.1f} ms); GPU thread idle {:.1f} ms, in "
+            "swap {:.1f} ms; file reads {} "
+            "({:.1f} ms, {} KB), opens {} ({:.1f} ms); memexport readbacks {} of which synchronous "
+            "{} "
+            "({:.1f} ms, {} KB)",
+            frame_index, ms, pipelines, pipeline_us / 1000.0, shaders, shader_us / 1000.0, textures,
+            texture_us / 1000.0, tex_created, tex_create_us / 1000.0, idle_us / 1000.0,
+            swap_us / 1000.0, reads, read_us / 1000.0, read_bytes / 1024, opens, open_us / 1000.0,
+            rb_fast, rb_sync, rb_sync_us / 1000.0, rb_sync_bytes / 1024);
+      }
+    }
+    last_swap = now;
+  }
+  hitch::ScopedUs hitch_swap_scope(hitch::g_stats.swap_us);
+
   if (!graphics_system_)
     return;
   ui::Presenter* presenter = graphics_system_->presenter();
@@ -2759,6 +2891,9 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_s
     return true;
   }
 
+  hitch::g_stats.readback_sync.fetch_add(1, std::memory_order_relaxed);
+  hitch::g_stats.readback_sync_bytes.fetch_add(total_size, std::memory_order_relaxed);
+  hitch::ScopedUs hitch_scope(hitch::g_stats.readback_sync_us);
   ID3D12Resource* readback_buffer = RequestReadbackBuffer(total_size);
   if (!readback_buffer) {
     return true;
@@ -2804,6 +2939,7 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
     return true;
   }
 
+  hitch::g_stats.readback_fast.fetch_add(1, std::memory_order_relaxed);
   const uint64_t readback_key =
       MakeMemexportReadbackKey(memexport_ranges_.front().base_address_dwords, total_size);
   ReadbackBuffer& readback = memexport_readback_buffers_[readback_key];
@@ -3265,6 +3401,14 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
     return;
   }
 
+  auto narrow = [](const wchar_t* w) {
+    std::string out;
+    for (; w && *w; ++w) {
+      out.push_back(*w < 0x80 ? static_cast<char>(*w) : '?');
+    }
+    return out.empty() ? std::string("(unnamed)") : out;
+  };
+
   D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
   if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
     for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node;
@@ -3273,11 +3417,15 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
           *node->pLastBreadcrumbValue == 0) {
         continue;
       }
-      REXGPU_ERROR("DRED breadcrumb: completed {} of {} ops", *node->pLastBreadcrumbValue,
-                   node->BreadcrumbCount);
-      uint32_t last = std::min(*node->pLastBreadcrumbValue, node->BreadcrumbCount);
-      uint32_t start = last > 3 ? last - 3 : 0;
-      uint32_t end = std::min(last + 1, node->BreadcrumbCount);
+      REXGPU_ERROR("DRED breadcrumb: list '{}' queue '{}' completed {} of {} ops",
+                   narrow(node->pCommandListDebugNameW), narrow(node->pCommandQueueDebugNameW),
+                   *node->pLastBreadcrumbValue, node->BreadcrumbCount);
+      if (*node->pLastBreadcrumbValue >= node->BreadcrumbCount) {
+        continue;
+      }
+      uint32_t last = *node->pLastBreadcrumbValue;
+      uint32_t start = last > 24 ? last - 24 : 0;
+      uint32_t end = std::min(last + 6, node->BreadcrumbCount);
       for (uint32_t i = start; i < end; i++) {
         REXGPU_ERROR("  [{}] op type {}{}", i, static_cast<int>(node->pCommandHistory[i]),
                      i == last ? " <-- FAULT" : "");
@@ -3286,9 +3434,22 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
   }
 
   D3D12_DRED_PAGE_FAULT_OUTPUT page_fault = {};
-  if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault)) && page_fault.PageFaultVA != 0) {
+  if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault))) {
     REXGPU_ERROR("DRED page fault at VA 0x{:016X}", page_fault.PageFaultVA);
+    int count = 0;
+    for (const D3D12_DRED_ALLOCATION_NODE* n = page_fault.pHeadExistingAllocationNode;
+         n && count < 32; n = n->pNext, ++count) {
+      REXGPU_ERROR("  existing allocation at the VA: type {} name '{}'",
+                   static_cast<int>(n->AllocationType), narrow(n->ObjectNameW));
+    }
+    count = 0;
+    for (const D3D12_DRED_ALLOCATION_NODE* n = page_fault.pHeadRecentFreedAllocationNode;
+         n && count < 32; n = n->pNext, ++count) {
+      REXGPU_ERROR("  recently freed allocation at the VA: type {} name '{}'",
+                   static_cast<int>(n->AllocationType), narrow(n->ObjectNameW));
+    }
   }
+  rex::FlushLogging();
 }
 
 bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {

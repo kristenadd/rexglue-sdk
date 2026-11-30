@@ -13,6 +13,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <rex/filesystem/device.h>
+#include <rex/graphics/hitch_stats.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
@@ -105,6 +106,9 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
                        ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block, mapped_u64 allocation_size_ptr,
                        u32 file_attributes, u32 share_access, u32 creation_disposition,
                        u32 create_options) {
+  rex::graphics::hitch::g_stats.file_opens.fetch_add(1, std::memory_order_relaxed);
+  rex::graphics::hitch::ScopedUs hitch_open_scope(rex::graphics::hitch::g_stats.file_open_us);
+
   // note used. maybe later
   // uint64_t allocation_size = 0;  // is this correct???
   // if (allocation_size_ptr) {
@@ -188,6 +192,10 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
                      mapped_void apc_context, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
                      mapped_void buffer, u32 buffer_length, mapped_u64 byte_offset_ptr) {
   uint64_t byte_offset = byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : 0;
+  rex::graphics::hitch::g_stats.file_reads.fetch_add(1, std::memory_order_relaxed);
+  rex::graphics::hitch::g_stats.file_read_bytes.fetch_add(static_cast<uint32_t>(buffer_length),
+                                                          std::memory_order_relaxed);
+  rex::graphics::hitch::ScopedUs hitch_scope(rex::graphics::hitch::g_stats.file_read_us);
   const bool apc_requested = (static_cast<uint32_t>(apc_routine_ptr) & ~1u) != 0;
   REXKRNL_IMPORT_TRACE(
       "NtReadFile",

@@ -18,6 +18,7 @@
 #include <utility>
 
 #include <rex/assert.h>
+#include <rex/graphics/hitch_stats.h>
 #include <rex/dbg.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/shared_memory.h>
@@ -1549,6 +1550,8 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
   // Assuming untiling will be the next operation.
   D3D12_RESOURCE_STATES resource_state = D3D12_RESOURCE_STATE_COPY_DEST;
   Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+  hitch::g_stats.textures_created.fetch_add(1, std::memory_order_relaxed);
+  hitch::ScopedUs hitch_scope(hitch::g_stats.texture_create_us);
   if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesDefault,
                                              provider.GetHeapFlagCreateNotZeroed(), &desc,
                                              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {
@@ -1561,6 +1564,8 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
                                                               bool load_mips) {
   D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
   TextureKey texture_key = d3d12_texture.key();
+  hitch::g_stats.textures_loaded.fetch_add(1, std::memory_order_relaxed);
+  hitch::ScopedUs hitch_scope(hitch::g_stats.texture_load_us);
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();

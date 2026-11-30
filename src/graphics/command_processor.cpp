@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <rex/graphics/hitch_stats.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
@@ -291,6 +292,7 @@ void CommandProcessor::WorkerThreadMain() {
       // We spin here waiting for new ones, as the overhead of waiting on our
       // event is too high.
       PrepareForWait();
+      hitch::ScopedUs hitch_idle_scope(hitch::g_stats.gpu_idle_us);
       uint32_t loop_count = 0;
       do {
         // If we spin around too much, revert to a "low-power" state.

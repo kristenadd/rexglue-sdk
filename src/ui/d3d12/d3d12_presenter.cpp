@@ -1181,6 +1181,10 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   paint_context_.present_submission_tracker.NextSubmission();
   switch (present_result) {
     case DXGI_ERROR_DEVICE_REMOVED:
+      if (REXCVAR_GET(d3d12_dred)) {
+        // Diagnostic runs: let the GPU command thread log the DRED data before the fatal error.
+        Sleep(3000);
+      }
       return PaintResult::kGpuLostExternally;
     case DXGI_ERROR_DEVICE_RESET:
       return PaintResult::kGpuLostResponsible;

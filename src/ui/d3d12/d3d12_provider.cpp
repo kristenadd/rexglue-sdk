@@ -23,6 +23,11 @@
 REXCVAR_DEFINE_BOOL(d3d12_debug, false, "UI/D3D12", "Enable Direct3D 12 and DXGI debug layer")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(
+    d3d12_dred, false, "UI/D3D12",
+    "Enable DRED (device-removed breadcrumbs and page fault data) without the debug layer")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(d3d12_break_on_error, false, "UI/D3D12",
                     "Break on Direct3D 12 validation errors");
 
@@ -227,8 +232,9 @@ bool D3D12Provider::Initialize() {
       REXLOG_WARN("Failed to enable the Direct3D 12 debug layer");
       debug = false;
     }
-
-    // Enable DRED (Device Removed Extended Data) for diagnosing GPU crashes.
+  }
+  // Enable DRED (Device Removed Extended Data) for diagnosing GPU crashes.
+  if (debug || REXCVAR_GET(d3d12_dred)) {
     {
       Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
       if (SUCCEEDED(pfn_d3d12_get_debug_interface_(IID_PPV_ARGS(&dred_settings)))) {
