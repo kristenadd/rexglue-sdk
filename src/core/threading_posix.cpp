@@ -363,8 +363,13 @@ class PosixConditionBase {
       if (timeout == std::chrono::milliseconds::max()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       } else {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+        // Keep the remainder at full precision: cast to milliseconds, the
+        // sub-millisecond rest of a 1 ms alertable poll slice became
+        // sleep_for(0), and every alertable WaitMultiple spun at 100% CPU --
+        // the audio worker alone took a whole core.
+        const std::chrono::steady_clock::duration remaining = end_time - now;
+        const std::chrono::steady_clock::duration sleep_time =
+            std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(1));
         std::this_thread::sleep_for(sleep_time);
       }
     }
@@ -1315,12 +1320,16 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
+    // Set with kSuspended, not after: see threading_mac.cpp (a Resume() in the
+    // gap was lost and the thread never started).
+    if (create_suspended) {
+      thread->handle_.suspend_count_ = 1;
+    }
     thread->handle_.state_signal_.notify_all();
   }
 
   if (create_suspended) {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
     thread->handle_.state_signal_.wait(lock,
                                        [thread] { return thread->handle_.suspend_count_ == 0; });
   }

@@ -77,6 +77,11 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   void ProcessEventLocked(const SDL_Event& event);
   void OnControllerDeviceAddedLocked(const SDL_Event& event);
   void OnControllerDeviceRemovedLocked(const SDL_Event& event);
+  // Keeps player 1 for a real controller: a virtual gamepad (on-screen touch
+  // controls) in slot 0 trades places with a physical one, and takes slot 0
+  // back when it is free. A virtual pad whose joystick property
+  // kKeepPlayerOneProperty is true keeps slot 0 regardless (testing).
+  void RebalanceVirtualLocked();
   void OnControllerDeviceAxisMotionLocked(const SDL_Event& event);
   void OnControllerDeviceButtonChangedLocked(const SDL_Event& event);
 

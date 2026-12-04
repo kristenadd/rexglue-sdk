@@ -23,6 +23,11 @@ static_assert(REX_PLATFORM_MAC, "This file is macOS-only");
 #include <memory>
 
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <pthread/qos.h>
+#include <mach/mach_time.h>
+#endif
 #include <semaphore.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -171,6 +176,26 @@ void SyncMemory() {
 }
 
 void Sleep(std::chrono::microseconds duration) {
+#if TARGET_OS_IPHONE
+  // iOS coalesces nanosleep timers: a 100 us sleep -- what a guest
+  // KeDelayExecutionThread(0) becomes on a below-normal thread -- measured
+  // ~0.5 ms on an iPhone, against ~0.08 ms on the Mac. Daytona chains such
+  // sleeps through its D3D callback thread several times per frame, which
+  // spread one frame's GPU work across ~10 ms instead of ~1 ms.
+  // mach_wait_until takes an absolute deadline without that leeway.
+  if (duration.count() <= 0) {
+    sched_yield();
+    return;
+  }
+  static const mach_timebase_info_data_t tb = [] {
+    mach_timebase_info_data_t t{};
+    mach_timebase_info(&t);
+    return t;
+  }();
+  const uint64_t ns = uint64_t(duration.count()) * 1000u;
+  mach_wait_until(mach_absolute_time() + ns * tb.denom / tb.numer);
+  return;
+#endif
   timespec rqtp = DurationToTimeSpec(duration);
   timespec rmtp = {};
   auto p_rqtp = &rqtp;
@@ -373,8 +398,13 @@ class PosixConditionBase {
       if (timeout == std::chrono::milliseconds::max()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       } else {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+        // Keep the remainder at full precision: cast to milliseconds, the
+        // sub-millisecond rest of a 1 ms alertable poll slice became
+        // sleep_for(0), and every alertable WaitMultiple spun at 100% CPU --
+        // the audio worker alone took a whole core.
+        const std::chrono::steady_clock::duration remaining = end_time - now;
+        const std::chrono::steady_clock::duration sleep_time =
+            std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(1));
         std::this_thread::sleep_for(sleep_time);
       }
     }
@@ -610,7 +640,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
       pthread_attr_destroy(&attr);
       return false;
     }
+#if TARGET_OS_IPHONE
+    // iOS schedules by QoS: the Xbox priorities below map to SCHED_FIFO 1-16,
+    // far under Darwin's default 31, and iOS runs such threads on the
+    // efficiency cores. Guest threads are the game: user-interactive.
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    if (false) {
+#else
     if (params.initial_priority != 0) {
+#endif
       sched_param sched{};
       sched.sched_priority = params.initial_priority + 1;
       if (pthread_attr_setschedpolicy(&attr, SCHED_FIFO) != 0) {
@@ -734,6 +772,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void set_priority(int new_priority) {
     WaitStarted();
+#if TARGET_OS_IPHONE
+    (void)new_priority;   // QoS decides on iOS (see Initialize)
+    return;
+#endif
     sched_param param{};
     param.sched_priority = new_priority;
     int result = pthread_setschedparam(thread_, SCHED_FIFO, &param);
@@ -1302,12 +1344,20 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
+    // The suspend count must be set in the SAME critical section that
+    // publishes kSuspended. WaitStarted() returns as soon as the state leaves
+    // kUninitialized, so a Resume() racing in after the notify but before a
+    // separate "suspend_count_ = 1" saw a count of 0, did nothing, and the
+    // thread then suspended itself for good: the guest's main thread never ran
+    // (a black screen on every few launches on an iPhone).
+    if (create_suspended) {
+      thread->handle_.suspend_count_ = 1;
+    }
     thread->handle_.state_signal_.notify_all();
   }
 
   if (create_suspended) {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
     thread->handle_.state_signal_.wait(lock,
                                        [thread] { return thread->handle_.suspend_count_ == 0; });
   }

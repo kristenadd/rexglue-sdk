@@ -20,9 +20,17 @@
 #include <fcntl.h>
 
 #if REX_PLATFORM_MAC
+#include <TargetConditionals.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#if !TARGET_OS_IPHONE
+#include <mach/mach_vm.h>  // macOS only; iOS has vm_region_64 (same thing on 64-bit)
+#endif
 #include <mach/vm_region.h>
+#if TARGET_OS_IPHONE
+#include <mach/mach_error.h>
+#include <mach/memory_object_types.h>
+#include <mach/vm_map.h>
+#endif
 #endif  // REX_PLATFORM_MAC
 
 #include <sys/mman.h>
@@ -364,9 +372,19 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
   mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
   mach_port_t object_name;
 
+#if TARGET_OS_IPHONE
+  vm_address_t region_address = static_cast<vm_address_t>(address);
+  vm_size_t region_size_ios = 0;
+  kern_return_t kr =
+      vm_region_64(mach_task_self(), &region_address, &region_size_ios, VM_REGION_BASIC_INFO_64,
+                   reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+  address = region_address;
+  region_size = region_size_ios;
+#else
   kern_return_t kr =
       mach_vm_region(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
                      reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+#endif
   if (kr != KERN_SUCCESS) {
     return false;
   }
@@ -411,6 +429,82 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
   return true;
 #endif
 }
+
+#if TARGET_OS_IPHONE
+// iOS / iPadOS: the sandbox refuses POSIX shared memory (shm_open), so the
+// guest's "file" is a Mach named memory entry instead -- anonymous, lazily
+// backed memory that can be mapped at several addresses at once, which is all
+// the guest views need. The handle is the entry's send right.
+FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
+                                          PageAccess access, bool commit) {
+  (void)path;
+  (void)commit;
+  memory_object_size_t size = length;
+  vm_prot_t prot = VM_PROT_READ;
+  if (access == PageAccess::kReadWrite || access == PageAccess::kExecuteReadWrite) {
+    prot |= VM_PROT_WRITE;
+  }
+  mach_port_t entry = MACH_PORT_NULL;
+  kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &size, 0,
+                                               MAP_MEM_NAMED_CREATE | prot, &entry, MACH_PORT_NULL);
+  if (kr != KERN_SUCCESS || size < length) {
+    REXLOG_ERROR("CreateFileMappingHandle: mach_make_memory_entry_64({:#x}) failed: {}", length,
+                 mach_error_string(kr));
+    if (entry != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), entry);
+    return kFileMappingHandleInvalid;
+  }
+  return static_cast<FileMappingHandle>(entry);
+}
+
+void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
+  (void)path;
+  mach_port_deallocate(mach_task_self(), static_cast<mach_port_t>(handle));
+}
+
+void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
+                  size_t file_offset) {
+  if (file_offset % page_size() != 0) {
+    return nullptr;
+  }
+  vm_prot_t prot = VM_PROT_NONE;
+  switch (access) {
+    case PageAccess::kReadOnly:
+    case PageAccess::kExecuteReadOnly:
+      prot = VM_PROT_READ;
+      break;
+    case PageAccess::kReadWrite:
+    case PageAccess::kExecuteReadWrite:
+      prot = VM_PROT_READ | VM_PROT_WRITE;
+      break;
+    default:
+      break;
+  }
+  vm_address_t address = reinterpret_cast<vm_address_t>(base_address);
+  // Like the POSIX path's MAP_FIXED: the view replaces the reservation under it.
+  const int flags = base_address ? (VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) : VM_FLAGS_ANYWHERE;
+  kern_return_t kr = vm_map(mach_task_self(), &address, length, 0, flags,
+                            static_cast<mem_entry_name_port_t>(handle),
+                            static_cast<vm_offset_t>(file_offset), FALSE, prot,
+                            VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+  if (kr != KERN_SUCCESS) {
+    REXLOG_ERROR("MapFileView: vm_map({:#x} bytes at offset {:#x}) failed: {}", length,
+                 file_offset, mach_error_string(kr));
+    return nullptr;
+  }
+  if (base_address && reinterpret_cast<void*>(address) != base_address) {
+    vm_deallocate(mach_task_self(), address, length);
+    return nullptr;
+  }
+  return reinterpret_cast<void*>(address);
+}
+
+bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
+  (void)handle;
+  return vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(base_address), length) ==
+         KERN_SUCCESS;
+}
+
+#else  // !TARGET_OS_IPHONE
 
 FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, size_t length,
                                           PageAccess access, bool commit) {
@@ -519,6 +613,8 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
 bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
   return munmap(base_address, length) == 0;
 }
+
+#endif  // TARGET_OS_IPHONE
 
 }  // namespace memory
 }  // namespace rex

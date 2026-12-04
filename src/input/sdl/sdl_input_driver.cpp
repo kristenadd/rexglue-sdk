@@ -515,10 +515,67 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
     UpdateXCapabilities(state);
 
     REXLOG_INFO("SDL OnControllerDeviceAdded: Added at index {}.", user_id);
+    RebalanceVirtualLocked();
   } else {
     // No more controllers needed, close it.
     SDL_CloseGamepad(controller);
     REXLOG_WARN("SDL OnControllerDeviceAdded: Ignored. No free slots.");
+  }
+}
+
+namespace {
+constexpr const char* kKeepPlayerOneProperty = "rex.input.virtual_keeps_player_one";
+
+bool IsVirtualPad(SDL_Gamepad* pad) {
+  return pad != nullptr && SDL_IsJoystickVirtual(SDL_GetGamepadID(pad));
+}
+bool KeepsPlayerOne(SDL_Gamepad* pad) {
+  return IsVirtualPad(pad) &&
+         SDL_GetBooleanProperty(SDL_GetJoystickProperties(SDL_GetGamepadJoystick(pad)),
+                                kKeepPlayerOneProperty, false);
+}
+}  // namespace
+
+void SDLInputDriver::RebalanceVirtualLocked() {
+  auto move_to_front = [this](size_t from, const char* why) {
+    std::swap(controllers_.at(0), controllers_.at(from));
+    std::swap(keystroke_states_.at(0), keystroke_states_.at(from));
+    for (size_t i : {size_t(0), from}) {
+      auto& c = controllers_.at(i);
+      if (c.sdl) {
+        SDL_SetGamepadPlayerIndex(c.sdl, int(i));
+        c.state_changed = true;
+      }
+    }
+    REXLOG_INFO("SDL: slot {} -> player 1 ({})", from, why);
+  };
+  SDL_Gamepad* first = controllers_.at(0).sdl;
+  if (KeepsPlayerOne(first)) return;
+  if (first == nullptr || IsVirtualPad(first)) {
+    // A real controller anywhere else takes player 1; failing that, a virtual
+    // pad moves into an empty slot 0.
+    for (size_t i = 1; i < controllers_.size(); ++i) {
+      SDL_Gamepad* pad = controllers_.at(i).sdl;
+      if (pad != nullptr && !IsVirtualPad(pad)) {
+        move_to_front(i, "a real controller outranks a virtual one");
+        return;
+      }
+    }
+    if (first == nullptr) {
+      for (size_t i = 1; i < controllers_.size(); ++i) {
+        if (IsVirtualPad(controllers_.at(i).sdl)) {
+          move_to_front(i, "the virtual pad takes the free slot");
+          return;
+        }
+      }
+    }
+  }
+  // A virtual pad that must keep player 1 (testing) reclaims it.
+  for (size_t i = 1; i < controllers_.size(); ++i) {
+    if (KeepsPlayerOne(controllers_.at(i).sdl)) {
+      move_to_front(i, "the virtual pad keeps player 1");
+      return;
+    }
   }
 }
 
@@ -530,6 +587,7 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
     controllers_.at(*idx) = {};
     keystroke_states_.at(*idx) = {};
     REXLOG_INFO("SDL OnControllerDeviceRemoved: Removed at player index {}.", *idx);
+    RebalanceVirtualLocked();
   } else {
     // Can happen in case all slots where full previously.
     REXLOG_WARN("SDL OnControllerDeviceRemoved: Ignored. Unused device.");

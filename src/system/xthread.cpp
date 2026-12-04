@@ -15,6 +15,10 @@
 
 #include <fmt/format.h>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include <pthread/qos.h>
+#endif
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
@@ -582,6 +586,18 @@ X_STATUS XThread::Terminate(int exit_code) {
 void XThread::Execute() {
   REXSYS_NOISY_DEBUG("Execute thid {} (handle={:08X}, '{}', native={:08X})", thread_id_, handle(),
                      thread_name_, thread_->system_id());
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  // iOS has two performance cores. Every guest thread starts user-interactive
+  // (threading_mac.cpp); left there, they all compete for those two and the
+  // main thread -- the one whose frame has to fit in 16.7 ms -- can land on an
+  // efficiency core. Keep it at the top and let the other guest threads yield
+  // to it.
+  pthread_set_qos_class_self_np(
+      (main_thread_ || thread_name_ == "Main XThread") ? QOS_CLASS_USER_INTERACTIVE
+                                                       : QOS_CLASS_USER_INITIATED,
+      0);
+#endif
 
   // Let the kernel know we are starting.
   kernel_state_->OnThreadExecute(this);

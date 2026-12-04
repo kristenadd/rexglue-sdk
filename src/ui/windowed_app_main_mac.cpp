@@ -14,6 +14,13 @@
 
 #include <SDL3/SDL.h>
 
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+// iOS: SDL supplies the real main(), which starts UIApplicationMain and calls
+// the function below (renamed SDL_main) once the app has finished launching.
+#include <SDL3/SDL_main.h>
+#endif
+
 int main(int argc, char** argv) {
   auto remaining = rex::cvar::Init(argc, argv);
   rex::cvar::ApplyEnvironment();
