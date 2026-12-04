@@ -11,9 +11,12 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <queue>
 #include <stack>
+#include <thread>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/thread.h>
@@ -35,7 +38,23 @@ class SDLAudioDriver : public AudioDriver {
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
 
+  void PacerMain();
+
   rex::thread::Semaphore* semaphore_ = nullptr;
+
+  // The guest renders a frame each time the semaphore is released. SDL takes
+  // audio in device-buffer bursts (1024 samples = 4 frames on macOS and iOS).
+  // Released in those bursts, the guest rendered 4 frames back to back, and
+  // Daytona USA's sound effects came out with whole 256-sample frames of
+  // silence through them (about 30 in 13 s of menu sounds): distorted, the
+  // voice samples drawn out. Frames the device took are counted here and
+  // released one per 256-sample period by pacer_thread_, the rate the
+  // console's audio hardware asked for them at; then there were none.
+  std::atomic<uint32_t> pending_releases_{0};
+  std::thread pacer_thread_;
+  std::mutex pacer_mutex_;
+  std::condition_variable pacer_cv_;
+  bool pacer_running_ = false;
 
   SDL_AudioStream* sdl_stream_ = nullptr;
   bool sdl_initialized_ = false;

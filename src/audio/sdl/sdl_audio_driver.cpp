@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 
 #include <rex/assert.h>
@@ -31,6 +32,14 @@ SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* s
     : AudioDriver(memory), semaphore_(semaphore) {}
 
 SDLAudioDriver::~SDLAudioDriver() {
+  if (pacer_thread_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lk(pacer_mutex_);
+      pacer_running_ = false;
+    }
+    pacer_cv_.notify_all();
+    pacer_thread_.join();
+  }
   assert_true(frames_queued_.empty());
   assert_true(frames_unused_.empty());
 }
@@ -98,7 +107,35 @@ bool SDLAudioDriver::Initialize() {
     return false;
   }
 
+  {
+    std::lock_guard<std::mutex> lk(pacer_mutex_);
+    pacer_running_ = true;
+  }
+  pacer_thread_ = std::thread([this] { PacerMain(); });
   return true;
+}
+
+void SDLAudioDriver::PacerMain() {
+  using clock = std::chrono::steady_clock;
+  const auto period = std::chrono::duration_cast<clock::duration>(
+      std::chrono::duration<double>(double(channel_samples_) / frame_frequency_));
+  auto next = clock::now();
+  std::unique_lock<std::mutex> lk(pacer_mutex_);
+  while (pacer_running_) {
+    next += period;
+    pacer_cv_.wait_until(lk, next, [this] { return !pacer_running_; });
+    if (!pacer_running_) break;
+    const auto now = clock::now();
+    if (now - next > period * 8) next = now;  // stalled (suspended app): resync
+    // One frame per period; two when more than a device buffer is owed, so a
+    // device clock slightly faster than this one cannot starve the queue.
+    uint32_t pending = pending_releases_.load();
+    uint32_t n = pending > 4 ? 2 : (pending ? 1 : 0);
+    while (n && !pending_releases_.compare_exchange_weak(pending, pending - n)) {
+      n = pending > 4 ? 2 : (pending ? 1 : 0);
+    }
+    if (n) semaphore_->Release(int(n), nullptr);
+  }
 }
 
 void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
@@ -131,6 +168,12 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 }
 
 void SDLAudioDriver::Shutdown() {
+  {
+    std::lock_guard<std::mutex> lk(pacer_mutex_);
+    pacer_running_ = false;
+  }
+  pacer_cv_.notify_all();
+  if (pacer_thread_.joinable()) pacer_thread_.join();
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
@@ -205,8 +248,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       }
       driver->frames_unused_.push(buffer);
 
-      auto ret = driver->semaphore_->Release(1, nullptr);
-      assert_true(ret);
+      driver->pending_releases_.fetch_add(1);
       additional_amount -= len;
     }
   }
